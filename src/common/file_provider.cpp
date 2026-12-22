@@ -4,6 +4,8 @@
 #include <cerrno>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <memory>
 
 #if defined(WITH_URING)
 #include <liburing.h>
@@ -126,19 +128,50 @@ bool write_range(int fd, size_t offset, const void *buf, size_t size) {
 }
 
 #if defined(WITH_POSIX_DIRECT)
-bool copy_range(int src_fd, size_t src_off, int dst_fd, size_t dst_off, size_t size) {
+// copy_file_range is fast (in-kernel, may use reflinks), but newer kernels
+// reject it across filesystem types (e.g. local SSD -> Lustre gives EXDEV).
+// On such errors, fall back to a pread/pwrite loop. The fallback uses explicit
+// offsets (no lseek), so it is safe when several threads share one fd.
+static std::atomic<bool> cfr_disabled{false};
+
+static bool cfr_unsupported(int err) {
+    return err == EXDEV || err == EOPNOTSUPP || err == ENOSYS || err == EINVAL || err == EBADF;
+}
+
+static bool rw_copy(int src_fd, size_t src_off, int dst_fd, size_t dst_off, size_t size) {
+    const size_t MAX_BUFF_SIZE = 1 << 24;
+    std::unique_ptr<char[]> buff(new char[std::min(MAX_BUFF_SIZE, size)]);
     while (size > 0) {
-        ssize_t transferred = copy_file_range(src_fd, (off64_t *)&src_off, dst_fd, (off64_t *)&dst_off, size, 0);
+        size_t chunk = std::min(MAX_BUFF_SIZE, size);
+        if (!read_range(src_fd, src_off, buff.get(), chunk) || !write_range(dst_fd, dst_off, buff.get(), chunk))
+            return false;
+        size -= chunk;
+        src_off += chunk;
+        dst_off += chunk;
+    }
+    return true;
+}
+
+bool copy_range(int src_fd, size_t src_off, int dst_fd, size_t dst_off, size_t size) {
+    // The kernel advances these on success only, so a fallback resumes where it stopped.
+    off64_t soff = src_off, doff = dst_off;
+    while (size > 0 && !cfr_disabled.load(std::memory_order_relaxed)) {
+        ssize_t transferred = copy_file_range(src_fd, &soff, dst_fd, &doff, size, 0);
         if (transferred == -1) {
             if (errno == EINTR)
                 continue;
+            if (cfr_unsupported(errno)) {
+                if (!cfr_disabled.exchange(true))
+                    INFO("copy_file_range failed (" << std::strerror(errno) << "), using pread/pwrite from now on");
+                break;
+            }
             return false;
         }
         if (transferred == 0)
-            break;
+            return false; // unexpected EOF on source
         size -= transferred;
     }
-    return size == 0;
+    return size == 0 || rw_copy(src_fd, soff, dst_fd, doff, size);
 }
 #else // WITH_POSIX_RW
 bool copy_range(int src_fd, size_t src_off, int dst_fd, size_t dst_off, size_t size) {

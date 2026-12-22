@@ -27,6 +27,13 @@ typedef std::function<void (int)> completion_t;
 
 static const std::string CHANNEL = "/dev/shm/veloc-socket-" + unique_suffix();
 static const int MAX_CLIENTS = 256;
+// THIS IS A HACK: 
+// A better idea would be to provide enumeration on command.hpp to define the status command types, 
+// to avoid inconsistent constant usagse in command version field.
+static const int STATUS_QUERY_COMPLETE = 12;
+static const int STATUS_CMD_COMPLETE = 10;
+static const int STATUS_CMD_PENDINGPROGRESS = 11;
+
 
 inline void backend_cleanup() {
     remove(CHANNEL.c_str());
@@ -70,8 +77,14 @@ public:
     }
 
     bool check_completion() {
-        ERROR("not yet implemented, use ipc_queue instead");
-        return false;
+        command_t c(id, command_t::STATUS, STATUS_QUERY_COMPLETE, "");
+        int reply;
+        if (write(fd, &c, sizeof(c)) != sizeof(c))
+            fatal_comm();
+        if (read(fd, &reply, sizeof(reply)) != sizeof(reply))
+            fatal_comm();
+        // backend will return true if there are no pending or in-progress requests, false otherwise
+        return reply == STATUS_CMD_COMPLETE;
     }
 
     void enqueue(const command_t &c) {
@@ -127,7 +140,12 @@ template<typename T> class comm_backend_t {
         std::unique_lock<std::mutex> lock(map_mutex);
         container_t *q = &client_map[sock];
         q->fd = sock;
-        if (e.command == command_t::STATUS) {
+        if (e.command == command_t::STATUS && e.version == STATUS_QUERY_COMPLETE) {
+            int reply = q->pending.empty() && q->progress.empty() ? STATUS_CMD_COMPLETE : STATUS_CMD_PENDINGPROGRESS;
+            if (write(sock, &reply, sizeof(reply)) != sizeof(reply))
+                fatal_comm();
+        }
+        else if (e.command == command_t::STATUS) {
             q->waiting = true;
             q->reset_status = e.version;
             send_wait_reply(q);
